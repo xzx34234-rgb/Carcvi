@@ -1,201 +1,133 @@
-from aiogram import Bot, Dispatcher, types
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.utils import executor
-import random, os, json, datetime
+# bot_complete.py
+import asyncio
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+import sqlite3
+from datetime import datetime, timedelta
+import random
+import string
 
-TOKEN = os.getenv("TOKEN")
-CHANNEL = "@your_channel"
+# ====== НАСТРОЙКИ ======
+API_TOKEN = "YOUR_BOT_TOKEN_HERE"  # Вставь токен своего бота
+ADMIN_ID = 123456789  # Твой Telegram ID (для админ-команд)
+ADMIN_USERNAME = "@Ctypesrr"  # Юзер, который будет указан пользователю
+CHANNEL_IDS = [-1001234567890, -1009876543210]  # ID 10 каналов, на которые нужно подписаться
 
-bot = Bot(token=TOKEN)
-dp = Dispatcher(bot)
+# ====== БАЗА ДАННЫХ ======
+conn = sqlite3.connect("bot.db")
+c = conn.cursor()
+c.execute('''
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    start_time TEXT,
+    completed INTEGER DEFAULT 0,
+    paid INTEGER DEFAULT 0,
+    reward_code TEXT
+)
+''')
+conn.commit()
 
-INVENTORY_FILE = "inventory.json"
-DAILY_FILE = "daily.json"
-TRADE_FILE = "trade.json"
+# ====== БОТ ======
+bot = Bot(token=API_TOKEN)
+dp = Dispatcher()
 
-# Загрузка/сохранение данных
-def load_json(file):
-    if not os.path.exists(file):
-        return {}
-    with open(file, "r") as f:
-        return json.load(f)
+# ====== Утилиты ======
+def generate_code(length=6):
+    return ''.join(random.choices(string.ascii_uppercase + string.digits, k=length))
 
-def save_json(file, data):
-    with open(file, "w") as f:
-        json.dump(data, f)
+def user_completed(user_id):
+    c.execute("SELECT completed, paid FROM users WHERE user_id=?", (user_id,))
+    row = c.fetchone()
+    if row:
+        return row[0] == 1 and row[1] == 0
+    return False
 
-users_inventory = load_json(INVENTORY_FILE)
-daily_tasks = load_json(DAILY_FILE)
-trade_offers = load_json(TRADE_FILE)  # {from_user: {"to_user": id, "car_index": i}}
+# ====== КНОПКИ ======
+def get_withdraw_keyboard():
+    kb = InlineKeyboardBuilder()
+    kb.add(InlineKeyboardButton(text="Вывести подарок", callback_data="withdraw"))
+    return kb.as_markup()
 
-# Авто: имя, редкость, цена
-cars = [
-    ("BMW M5", "Rare", 100),
-    ("Audi RS7", "Rare", 100),
-    ("Toyota Supra", "Epic", 300),
-    ("Ferrari SF90", "Legendary", 1000),
-]
+# ====== КОМАНДА /START ======
+@dp.message(F.text == "/start")
+async def start(message: types.Message):
+    user_id = message.from_user.id
+    now = datetime.now().isoformat()
+    reward_code = generate_code()
+    c.execute("INSERT OR IGNORE INTO users (user_id, start_time, reward_code) VALUES (?, ?, ?)",
+              (user_id, now, reward_code))
+    conn.commit()
 
-# Главные кнопки
-kb_main = ReplyKeyboardMarkup(resize_keyboard=True)
-kb_main.add(KeyboardButton("🎁 Открыть кейс"))
-kb_main.add(KeyboardButton("📦 Инвентарь"))
-kb_main.add(KeyboardButton("🔧 Тюнинг авто"))
-kb_main.add(KeyboardButton("💰 Баланс / Обмен"))
-kb_main.add(KeyboardButton("📅 Ежедневные задания"))
-kb_main.add(KeyboardButton("🤝 Обмен авто"))
+    text = (
+        f"Привет! 🎉\n\n"
+        f"Подпишись на все 10 каналов и останься там 4 дня.\n"
+        f"После этого сможешь вывести подарок.\n\n"
+        f"Твой уникальный код для вывода: {reward_code}\n\n"
+        f"Все вопросы по подаркам: {ADMIN_USERNAME}"
+    )
+    await message.answer(text, reply_markup=get_withdraw_keyboard())
 
-# Проверка подписки
-async def check_sub(user_id):
-    try:
-        member = await bot.get_chat_member(CHANNEL, user_id)
-        return member.status != "left"
-    except:
-        return False
-
-def ensure_user(user_id):
-    if user_id not in users_inventory:
-        users_inventory[user_id] = {"cars": [], "coins": 500}
-        save_json(INVENTORY_FILE, users_inventory)
-    if user_id not in daily_tasks:
-        daily_tasks[user_id] = {"last_claim": "", "claimed": False}
-        save_json(DAILY_FILE, daily_tasks)
-
-# /start
-@dp.message_handler(commands=["start"])
-async def start(msg: types.Message):
-    if not await check_sub(msg.from_user.id):
-        await msg.answer("❌ Подпишись на канал, чтобы пользоваться ботом")
+# ====== CALLBACK ДЛЯ ВЫВОДА ======
+@dp.callback_query(F.data == "withdraw")
+async def withdraw(callback: types.CallbackQuery):
+    user_id = callback.from_user.id
+    c.execute("SELECT start_time, completed, paid, reward_code FROM users WHERE user_id=?", (user_id,))
+    row = c.fetchone()
+    if not row:
+        await callback.message.answer("Что-то пошло не так, начни заново с /start")
         return
-    ensure_user(str(msg.from_user.id))
-    await msg.answer("🚗 Добро пожаловать в Car Case Bot!", reply_markup=kb_main)
 
-# Основное меню
-@dp.message_handler()
-async def menu_handler(msg: types.Message):
-    user_id = str(msg.from_user.id)
-    if not await check_sub(msg.from_user.id):
-        await msg.answer("❌ Подпишись на канал, чтобы пользоваться ботом")
+    start_time = datetime.fromisoformat(row[0])
+    completed, paid, code = row[1], row[2], row[3]
+
+    now = datetime.now()
+    if paid:
+        await callback.message.answer("Подарок уже отправлен ✅")
         return
-    ensure_user(user_id)
-    user_data = users_inventory[user_id]
 
-    if msg.text == "🎁 Открыть кейс":
-        bonus = 10 if daily_tasks[user_id]["claimed"] else 0
-        weights = [50+bonus,50+bonus,25+bonus,10+bonus]
-        car = random.choices(cars, weights=weights, k=1)[0]
-        user_data["cars"].append({"car": car[0], "stage":1, "value": car[2]})
-        save_json(INVENTORY_FILE, users_inventory)
-        await msg.answer(f"🎉 Ты выбил: {car[0]} ({car[1]}), Stage 1")
+    if (now - start_time) >= timedelta(days=4):
+        # помечаем completed
+        c.execute("UPDATE users SET completed=1 WHERE user_id=?", (user_id,))
+        conn.commit()
+        await callback.message.answer(
+            f"Задание выполнено! 🎁\n"
+            f"Сделай скрин и отправь администратору {ADMIN_USERNAME}.\n"
+            f"Код для проверки: {code}"
+        )
+    else:
+        remaining = timedelta(days=4) - (now - start_time)
+        await callback.message.answer(
+            f"Еще не прошло 4 дня ⏳\nОсталось: {remaining.days} дн. {remaining.seconds//3600} ч."
+        )
 
-    elif msg.text == "📦 Инвентарь":
-        inv = user_data["cars"]
-        if not inv:
-            await msg.answer("📦 Инвентарь пуст")
-            return
-        kb_inv = InlineKeyboardMarkup(row_width=1)
-        for i, item in enumerate(inv):
-            kb_inv.add(InlineKeyboardButton(f"{item['car']} (Stage {item['stage']})", callback_data=f"tune_{i}"))
-        await msg.answer("🚗 Твой инвентарь:\nВыбери авто для тюнинга:", reply_markup=kb_inv)
-
-    elif msg.text == "🔧 Тюнинг авто":
-        inv = user_data["cars"]
-        if not inv:
-            await msg.answer("📦 Инвентарь пуст")
-            return
-        kb_tune = InlineKeyboardMarkup(row_width=1)
-        for i, item in enumerate(inv):
-            kb_tune.add(InlineKeyboardButton(f"{item['car']} (Stage {item['stage']})", callback_data=f"tune_{i}"))
-        await msg.answer("🔧 Выбери авто для тюнинга:", reply_markup=kb_tune)
-
-    elif msg.text == "💰 Баланс / Обмен":
-        balance_text = f"💰 Валюта: {user_data['coins']} монет\n\nВыбери авто, чтобы продать:"
-        kb_sell = InlineKeyboardMarkup(row_width=1)
-        for i, item in enumerate(user_data["cars"]):
-            kb_sell.add(InlineKeyboardButton(f"{item['car']} (Stage {item['stage']}) — {item['value']} монет", callback_data=f"sell_{i}"))
-        await msg.answer(balance_text, reply_markup=kb_sell)
-
-    elif msg.text == "📅 Ежедневные задания":
-        today = str(datetime.date.today())
-        task = daily_tasks[user_id]
-        if task["last_claim"] == today:
-            await msg.answer("✅ Ты уже получил ежедневный бонус сегодня!")
-        else:
-            bonus_coins = 100
-            user_data["coins"] += bonus_coins
-            daily_tasks[user_id] = {"last_claim": today, "claimed": True}
-            save_json(INVENTORY_FILE, users_inventory)
-            save_json(DAILY_FILE, daily_tasks)
-            await msg.answer(f"🎁 Ежедневный бонус: {bonus_coins} монет получено!")
-
-    elif msg.text == "🤝 Обмен авто":
-        inv = user_data["cars"]
-        if not inv:
-            await msg.answer("📦 Инвентарь пуст")
-            return
-        kb_trade = InlineKeyboardMarkup(row_width=1)
-        for i, item in enumerate(inv):
-            kb_trade.add(InlineKeyboardButton(f"{item['car']} (Stage {item['stage']})", callback_data=f"trade_{i}"))
-        await msg.answer("🤝 Выбери авто, чтобы предложить обмен другому игроку (введите ID получателя после выбора):", reply_markup=kb_trade)
-
-# Тюнинг, продажа и обмен
-@dp.callback_query_handler(lambda c: c.data.startswith(("tune_","sell_","trade_")))
-async def callback_handler(call: types.CallbackQuery):
-    user_id = str(call.from_user.id)
-    ensure_user(user_id)
-    data = users_inventory[user_id]
-    index = int(call.data.split("_")[1])
-
-    if call.data.startswith("tune_"):
-        car = data["cars"][index]
-        if car["stage"] >= 5:
-            await call.answer(f"{car['car']} уже на максимальном стейдже!", show_alert=True)
-            return
-        car["stage"] += 1
-        bonus = 10
-        data["coins"] += bonus
-        save_json(INVENTORY_FILE, users_inventory)
-        await call.answer(f"🔧 {car['car']} теперь Stage {car['stage']}\n💰 +{bonus} монет за тюнинг", show_alert=True)
-        kb_tune = InlineKeyboardMarkup(row_width=1)
-        for i, item in enumerate(data["cars"]):
-            kb_tune.add(InlineKeyboardButton(f"{item['car']} (Stage {item['stage']})", callback_data=f"tune_{i}"))
-        await call.message.edit_text("🔧 Выбери авто для тюнинга:", reply_markup=kb_tune)
-
-    elif call.data.startswith("sell_"):
-        car = data["cars"].pop(index)
-        data["coins"] += car["value"]
-        save_json(INVENTORY_FILE, users_inventory)
-        await call.answer(f"💰 Продал {car['car']} за {car['value']} монет!", show_alert=True)
-        kb_sell = InlineKeyboardMarkup(row_width=1)
-        for i, item in enumerate(data["cars"]):
-            kb_sell.add(InlineKeyboardButton(f"{item['car']} (Stage {item['stage']}) — {item['value']} монет", callback_data=f"sell_{i}"))
-        balance_text = f"💰 Валюта: {data['coins']} монет\n\nВыбери авто, чтобы продать:"
-        await call.message.edit_text(balance_text, reply_markup=kb_sell)
-
-    elif call.data.startswith("trade_"):
-        # временный обмен, для упрощения: пользователь вводит ID получателя в чат после выбора авто
-        car = data["cars"][index]
-        trade_offers[user_id] = {"car_index": index}
-        save_json(TRADE_FILE, trade_offers)
-        await call.answer(f"📩 Выбран {car['car']} для обмена! Введи ID пользователя в чат, чтобы отправить предложение.", show_alert=True)
-
-# Обработка ввода ID для обмена
-@dp.message_handler(lambda m: m.text.isdigit())
-async def handle_trade_id(msg: types.Message):
-    from_id = str(msg.from_user.id)
-    if from_id not in trade_offers:
+# ====== КОМАНДА ДЛЯ АДМИНА: СПИСОК ОЖИДАЮЩИХ ======
+@dp.message(F.text == "/pending" and F.from_user.id == ADMIN_ID)
+async def pending(message: types.Message):
+    c.execute("SELECT user_id, reward_code FROM users WHERE completed=1 AND paid=0")
+    rows = c.fetchall()
+    if not rows:
+        await message.answer("Нет пользователей, ожидающих подарок ✅")
         return
-    to_id = msg.text
-    ensure_user(from_id)
-    ensure_user(to_id)
-    car_index = trade_offers[from_id]["car_index"]
-    car = users_inventory[from_id]["cars"].pop(car_index)
-    users_inventory[to_id]["cars"].append(car)
-    save_json(INVENTORY_FILE, users_inventory)
-    trade_offers.pop(from_id)
-    save_json(TRADE_FILE, trade_offers)
-    await msg.answer(f"🤝 Авто {car['car']} успешно отправлено пользователю {to_id}!")
+    text = "Пользователи, которым нужно вручную отправить подарок:\n\n"
+    for r in rows:
+        text += f"User ID: {r[0]} | Код: {r[1]}\n"
+    await message.answer(text)
 
-# Запуск
+# ====== КОМАНДА ДЛЯ МАРКИРОВКИ ПОЛУЧЕННОГО ПОДАРКА ======
+@dp.message(F.text.startswith("/mark_paid") and F.from_user.id == ADMIN_ID)
+async def mark_paid(message: types.Message):
+    parts = message.text.split()
+    if len(parts) != 2:
+        await message.answer("Использование: /mark_paid <user_id>")
+        return
+    user_id = int(parts[1])
+    c.execute("UPDATE users SET paid=1 WHERE user_id=?", (user_id,))
+    conn.commit()
+    await message.answer(f"Подарок отмечен как отправленный для {user_id} ✅")
+
+# ====== ЗАПУСК БОТА ======
 if __name__ == "__main__":
-    executor.start_polling(dp)
+    import logging
+    logging.basicConfig(level=logging.INFO)
+    dp.run_polling(bot)
